@@ -55,6 +55,7 @@ mod t_sqlite;
 mod t_storage;
 mod t_cache_storage;
 mod t_startup;
+mod t_thumb_db;
 mod t_utils;
 mod t_video;
 
@@ -587,6 +588,9 @@ async fn main() {
             app.run(move |app_handle, event| match event {
                 tauri::RunEvent::Ready => {
                     t_log::info("app", "Application ready");
+                    if let Ok(lib_id) = t_config::current_library_id() {
+                        t_thumb_db::trigger_legacy_migration_if_needed(&lib_id);
+                    }
                     if aptabase_enabled {
                         let age_bucket = t_config::get_or_init_install_age_bucket();
                         let props = serde_json::json!({ "age_bucket": age_bucket });
@@ -596,6 +600,7 @@ async fn main() {
                 tauri::RunEvent::Exit { .. } => {
                     t_log::info("app", "Application exiting");
                     metadata::xmp::writeback::shutdown();
+                    t_thumb_db::close_all();
                     t_utils::clear_active_index_markers_on_exit();
                     t_log::flush_pending();
                 }

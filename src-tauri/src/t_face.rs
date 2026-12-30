@@ -933,7 +933,7 @@ pub fn run_face_indexing(
                     // Optimization: Try to use thumbnail first
                     // We need to know if we used a thumbnail to scale the bbox
                     let thumb = crate::t_cmds::with_current_library(&scan_library_id, || {
-                        t_sqlite::AThumb::fetch(file_id)
+                        t_sqlite::AThumb::fetch_raw(file_id)
                     });
                     if crate::t_config::current_library_id().ok().as_deref()
                         != Some(scan_library_id.as_str())

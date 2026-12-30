@@ -1014,22 +1014,46 @@ pub fn get_thumbnail_cache_size() -> Result<u64, String> {
         ));
     }
     let mut total: u64 = 0;
-    for entry in walkdir::WalkDir::new(&cache_root) {
-        // Cache cleanup is best-effort: permission errors or files disappearing
-        // mid-walk should not prevent reporting the size of the readable cache.
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_file() {
+    // O(1) measurement for migrated `thumbnails.db` caches per library, plus
+    // fallback walk only for any legacy numeric album directories still present.
+    let entries = fs::read_dir(&cache_root).map_err(|e| e.to_string())?;
+    for lib_entry in entries.flatten() {
+        if !lib_entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
             continue;
         }
-        let is_thumb = matches!(
-            entry.path().extension().and_then(|ext| ext.to_str()),
-            Some("jpg" | "png")
-        );
-        if !is_thumb {
+        let lib_dir = lib_entry.path();
+        let db_path = lib_dir
+            .join(crate::t_thumb_db::THUMB_DB_DIR_NAME)
+            .join(crate::t_thumb_db::THUMB_DB_FILE_NAME);
+        total = total.saturating_add(crate::t_thumb_db::db_files_disk_size(&db_path));
+
+        let Ok(sub_entries) = fs::read_dir(&lib_dir) else {
             continue;
+        };
+        for sub in sub_entries.flatten() {
+            let name = sub.file_name();
+            if name.to_str().is_none_or(|s| s.parse::<i64>().is_err()) {
+                continue;
+            }
+            if !sub.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(sub.path()) {
+                let Ok(entry) = entry else { continue };
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let is_thumb = matches!(
+                    entry.path().extension().and_then(|ext| ext.to_str()),
+                    Some("jpg" | "png")
+                );
+                if !is_thumb {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else { continue };
+                total = total.saturating_add(metadata.len());
+            }
         }
-        let Ok(metadata) = entry.metadata() else { continue };
-        total = total.saturating_add(metadata.len());
     }
     Ok(total)
 }

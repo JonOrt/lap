@@ -222,7 +222,9 @@ fn album_trees(source: &Path, library_ids: &[String]) -> Result<Vec<PathBuf>, St
         for entry in fs::read_dir(&library).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.file_name().to_string_lossy().parse::<i64>().is_ok()
-                || entry.file_name() == "edit-previews" {
+                || entry.file_name() == "edit-previews"
+                || entry.file_name() == crate::t_thumb_db::THUMB_DB_DIR_NAME
+            {
                 let kind = entry.file_type().map_err(|e| e.to_string())?;
                 if kind.is_symlink() {
                     return Err("Cannot migrate a symlinked thumbnail album directory.".into());
@@ -374,8 +376,11 @@ fn recover_interrupted(target: &Path, active_root: &Path) -> Result<Vec<String>,
                 || tree
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .and_then(|name| name.parse::<i64>().ok())
-                    .is_none()
+                    .is_none_or(|name| {
+                        name.parse::<i64>().is_err()
+                            && name != "edit-previews"
+                            && name != crate::t_thumb_db::THUMB_DB_DIR_NAME
+                    })
         })
     {
         return Err("Unsafe cache migration record; no cache files were removed.".into());
@@ -655,6 +660,7 @@ pub(crate) fn remove_library_cache(library_id: &str) -> Vec<String> {
         Ok(guard) => guard,
         Err(error) => return vec![error],
     };
+    crate::t_thumb_db::close_library(library_id);
     // The configured root is already the full lap-thumbnail-cache path.
     // Motion videos remain under the system root, so clean both locations.
     remove_library_cache_from_roots(library_id, [root(), t_config::get_app_cache_dir()])
@@ -708,9 +714,17 @@ pub fn change(
     cancellation: &MigrationCancellation,
     progress: impl FnMut(CacheProgress),
 ) -> Result<CacheChangeResult, CacheChangeError> {
+    if crate::t_thumb_db::has_active_legacy_migrations() {
+        return Err(
+            "Thumbnail cache migration is currently running. Please retry once it finishes."
+                .into(),
+        );
+    }
     let _guard = CACHE_IO.try_write().map_err(|_| {
         "Thumbnail cache is busy. Please retry after current operations finish.".to_string()
     })?;
+    // Flush, WAL-checkpoint, and close all open thumbnail DB handles before copying.
+    crate::t_thumb_db::close_all();
     cancellation.check()?;
     let config = t_config::load_app_config()?;
     let default_root = t_config::get_app_cache_dir()?;
@@ -1396,5 +1410,28 @@ mod tests {
             fs::read(external.0.join("private.jpg")).unwrap(),
             b"private"
         );
+    }
+
+    #[test]
+    fn migrates_and_recovers_thumbnails_db_directory_alongside_album_caches() {
+        let source = TestDir::new();
+        let target = TestDir::new();
+        source.put("default/thumbnails/thumbnails.db", b"sqlite-thumb-db-bytes");
+        source.put("default/edit-previews/v1", b"edit-preview-bytes");
+
+        let trees = album_trees(&source.0, &["default".into()]).unwrap();
+        assert!(trees.contains(&PathBuf::from("default/thumbnails")));
+        assert!(trees.contains(&PathBuf::from("default/edit-previews")));
+
+        transfer(&source.0, &target.0, &trees, |_| {}, || Ok(())).unwrap();
+        assert_eq!(
+            fs::read(target.0.join("default/thumbnails/thumbnails.db")).unwrap(),
+            b"sqlite-thumb-db-bytes"
+        );
+        assert_eq!(
+            fs::read(target.0.join("default/edit-previews/v1")).unwrap(),
+            b"edit-preview-bytes"
+        );
+        assert!(!source.0.join("default/thumbnails").exists());
     }
 }

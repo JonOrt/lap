@@ -164,7 +164,7 @@ pub fn register_protocols(builder: Builder<Wry>) -> Builder<Wry> {
                         let edited = edited_display(&file, options)?;
                         let cached = if !repair && edited.is_none() {
                             let path = file.file_path.as_deref().unwrap_or_default();
-                            t_sqlite::AThumb::get_thumb_if_available(file_id, path, false, file.album_accessible)?
+                            t_sqlite::AThumb::get_thumb_raw_if_available(file_id, path, false, file.album_accessible)?
                                 .and_then(|thumb| thumb.thumb_data)
                         } else { None };
                         Ok((file, edited, cached))

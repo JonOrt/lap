@@ -6363,7 +6363,21 @@ fn rescan_existing_phase1_items(
             match touch_ok {
                 Ok(()) => {
                     let album_is_accessible = album_accessible(album_id);
-                    let cache_access = crate::t_cache_storage::access().ok();
+                    // Fetch thumbnail DB keys BEFORE acquiring `t_cache_storage::access()`
+                    // to avoid recursive RwLock acquisition on the same thread.
+                    let (cached_db_keys, legacy_migrated) =
+                        match crate::t_thumb_db::store_for_library(scan_library_id) {
+                            Ok(store) => {
+                                let keys = store.get_keys_many(&ids).unwrap_or_default();
+                                (Some(keys), store.is_legacy_migrated())
+                            }
+                            Err(_) => (None, false),
+                        };
+                    let cache_access = if legacy_migrated {
+                        None
+                    } else {
+                        crate::t_cache_storage::access().ok()
+                    };
                     for (item, row, fs_meta) in unchanged {
                         let thumb_source_mtime = fs_meta
                             .modified()
@@ -6383,6 +6397,8 @@ fn rescan_existing_phase1_items(
                                 thumbnail_size,
                                 prefer_embedded_raw_thumbnail,
                                 cache_access.is_some(),
+                                cached_db_keys.as_ref(),
+                                legacy_migrated,
                             )
                             .unwrap_or(true);
                         let outcome = build_outcome_from_parts(
@@ -7508,6 +7524,7 @@ pub async fn index_album_worker(
         }
     }
     let phase2_elapsed = phase2_start.elapsed().as_secs_f64();
+    crate::t_thumb_db::flush_library(&scan_library_id);
 
     with_progress_tracker(&tracker, |tracker| tracker.emit_now());
     let mut final_snapshot = with_progress_tracker(&tracker, |tracker| tracker.snapshot());

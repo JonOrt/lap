@@ -879,6 +879,13 @@ fn ensure_db_storage_change_allowed(
         );
     }
 
+    if crate::t_thumb_db::has_active_legacy_migrations() {
+        return Err(
+            "Cannot change database storage while thumbnail cache migration is running."
+                .to_string(),
+        );
+    }
+
     Ok(())
 }
 
@@ -1007,8 +1014,10 @@ pub async fn switch_library(app_handle: tauri::AppHandle, id: String) -> Result<
     // The blocking task reports whether the target library turned out to be corrupt, deciding from
     // create_db's returned error itself rather than re-reading the process-global flag afterwards
     // (which a concurrent switch could resolve against a different library).
+    let switch_target = id.clone();
     let corrupted = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
         let _guard = FILE_REFRESH_LIBRARY_LOCK.write().map_err(|e| e.to_string())?;
+        crate::t_thumb_db::close_all();
         t_config::switch_library(&id)?;
         t_utils::clear_album_accessibility();
         t_sqlite::clear_conn_pool();
@@ -1024,6 +1033,7 @@ pub async fn switch_library(app_handle: tauri::AppHandle, id: String) -> Result<
     if corrupted {
         return Ok(());
     }
+    crate::t_thumb_db::trigger_legacy_migration_if_needed(&switch_target);
     t_utils::restore_album_scopes(&app_handle)?;
     tauri::async_runtime::spawn_blocking(|| -> Result<(), String> {
         let mut albums = Album::get_all_albums()
@@ -1286,19 +1296,26 @@ pub async fn remove_album(state: State<'_, IndexCancellation>, id: i64) -> Resul
     state.0.lock().unwrap().insert(id, true);
     t_utils::wait_for_album_scan_end(id).await?;
 
-    let result = {
+    let (result, removed_file_ids) = {
         let album_sync_lock = t_utils::album_sync_lock(id);
         let _album_sync_guard = album_sync_lock
             .lock()
             .map_err(|_| format!("Album sync lock poisoned: {}", id))?;
-        Album::delete_from_db(id)
-            .map_err(|e| format!("Error while removing album with id {}: {}", id, e))?
+        let file_ids = t_sqlite::AFile::get_file_ids_in_album(id).unwrap_or_default();
+        let removed = Album::delete_from_db(id)
+            .map_err(|e| format!("Error while removing album with id {}: {}", id, e))?;
+        (removed, file_ids)
     };
     t_utils::release_album_sync_lock(id);
 
     let library_id = crate::t_config::load_app_config()
         .map(|c| c.current_library_id)
         .unwrap_or_else(|_| "default".to_string());
+    if !removed_file_ids.is_empty() {
+        if let Ok(store) = crate::t_thumb_db::store_for_library(&library_id) {
+            let _ = store.delete_many_async(removed_file_ids);
+        }
+    }
     if let Err(error) = crate::t_cache_storage::remove_album_cache(&library_id, id) {
         eprintln!("Album {id} was removed, but its thumbnail cache could not be cleaned: {error}");
     }

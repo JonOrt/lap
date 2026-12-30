@@ -30,7 +30,6 @@ use std::io::Cursor;
 use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, State};
@@ -4340,6 +4339,21 @@ impl AFile {
         Ok(result)
     }
 
+    pub fn get_file_ids_in_album(album_id: i64) -> Result<Vec<i64>, String> {
+        let conn = open_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id FROM afiles a
+                 JOIN afolders f ON a.folder_id = f.id
+                 WHERE f.album_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![album_id], |row| row.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     // delete a file from db
     pub fn delete(id: i64) -> Result<usize, String> {
         let mut conn = open_conn()?;
@@ -4357,6 +4371,9 @@ impl AFile {
             .map_err(|e| e.to_string())?;
         let needs_thumbnail = reconcile_affected_persons_on(&tx, &affected_persons)?;
         tx.commit().map_err(|e| e.to_string())?;
+        if let Ok(store) = crate::t_thumb_db::store_for_library(&AThumb::get_current_library_id()) {
+            let _ = store.delete_many_async(vec![id]);
+        }
         refresh_person_thumbnails(needs_thumbnail);
         Ok(result)
     }
@@ -4392,6 +4409,9 @@ impl AFile {
         }
         let needs_thumbnail = reconcile_affected_persons_on(&tx, &affected_persons)?;
         tx.commit().map_err(|e| e.to_string())?;
+        if let Ok(store) = crate::t_thumb_db::store_for_library(&AThumb::get_current_library_id()) {
+            let _ = store.delete_many_async(ids.to_vec());
+        }
         refresh_person_thumbnails(needs_thumbnail);
         Ok(deleted)
     }
@@ -7020,6 +7040,20 @@ impl AFile {
         let scan_predicate = Self::album_scan_predicate("a");
         let affected_persons =
             person_ids_for_unseen_in_album_on(&tx, album_id, current_scan_time, &scan_predicate)?;
+        let select_query = format!(
+            "SELECT a.id FROM afiles AS a
+             WHERE COALESCE(last_scan_time, 0) < ?1
+             AND folder_id IN (SELECT id FROM afolders WHERE album_id = ?2)
+             AND {}",
+            scan_predicate
+        );
+        let deleted_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(&select_query).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![current_scan_time, album_id], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
         let query = format!("DELETE FROM afiles AS a
             WHERE COALESCE(last_scan_time, 0) < ?1
             AND folder_id IN (SELECT id FROM afolders WHERE album_id = ?2)
@@ -7029,6 +7063,11 @@ impl AFile {
             .map_err(|e| e.to_string())?;
         let needs_thumbnail = reconcile_affected_persons_on(&tx, &affected_persons)?;
         tx.commit().map_err(|e| e.to_string())?;
+        if !deleted_ids.is_empty() {
+            if let Ok(store) = crate::t_thumb_db::store_for_library(&AThumb::get_current_library_id()) {
+                let _ = store.delete_many_async(deleted_ids);
+            }
+        }
         refresh_person_thumbnails(needs_thumbnail);
         Ok(result)
     }
@@ -9134,7 +9173,7 @@ impl AFile {
         }
 
         // Without a stored thumbnail, encoding reads (and would download) an online-only original.
-        let thumb = AThumb::fetch(file_id);
+        let thumb = AThumb::fetch_raw(file_id);
         if !matches!(&thumb, Ok(Some(t)) if t.thumb_data.is_some()) && t_utils::is_cloud_only_path(&file_path) {
             return Err("Skipped: the original is online-only".to_string());
         }
@@ -9713,45 +9752,6 @@ impl AThumb {
         Ok(None)
     }
 
-    fn write_thumb_cache_bytes(
-        library_id: &str,
-        album_id: i64,
-        thumb_key: &str,
-        data: &[u8],
-    ) -> Result<PathBuf, String> {
-        let _cache_access = crate::t_cache_storage::access()?;
-        let extension = Self::cache_extension(data).ok_or("Invalid thumbnail data")?;
-        let path = Self::get_thumb_cache_path_for_key(library_id, album_id, thumb_key, extension)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let temp_path = path.with_extension(format!(
-            "{}.{}.tmp",
-            process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::write(&temp_path, data).map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        let published = {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::{core::PCWSTR, Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH}};
-            let from: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
-                .map_err(|e| e.to_string())
-        };
-        #[cfg(not(windows))]
-        let published = fs::rename(&temp_path, &path).map_err(|e| e.to_string());
-        if let Err(error) = published { let _ = fs::remove_file(&temp_path); return Err(error); }
-        for other in Self::CACHE_EXTENSIONS.into_iter().filter(|other| *other != extension) {
-            let _ = fs::remove_file(path.with_extension(other));
-        }
-        Ok(path)
-    }
-
     fn delete_thumb_cache_for_key(
         library_id: &str,
         album_id: i64,
@@ -9781,23 +9781,32 @@ impl AThumb {
             _ => Self::get_current_library_id(),
         };
 
-        // Read referenced thumb_keys from the target library's DB. When it's the
-        // current library, reuse the pooled connection; otherwise open a transient
-        // connection to that library's DB file (same pattern as get_library_info).
-        let read_keys = |conn: &Connection| -> Result<HashSet<String>, String> {
-            let mut stmt = conn.prepare("SELECT thumb_key FROM athumbs WHERE thumb_key IS NOT NULL")
+        // Read referenced `(file_id -> thumb_key)` and edit version keys from the target
+        // library's DB. When it's the current library, reuse the pooled connection; otherwise
+        // open a transient connection to that library's DB file.
+        let read_keys = |conn: &Connection| -> Result<(HashMap<i64, String>, HashSet<String>), String> {
+            let mut stmt = conn
+                .prepare("SELECT file_id, thumb_key FROM athumbs WHERE thumb_key IS NOT NULL")
                 .map_err(|e| e.to_string())?;
-            let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| e.to_string())?;
-            let mut keys = rows.collect::<Result<HashSet<String>, _>>().map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut valid_file_keys = HashMap::new();
+            let mut keys = HashSet::new();
+            for row in rows {
+                let (fid, key) = row.map_err(|e| e.to_string())?;
+                keys.insert(key.clone());
+                valid_file_keys.insert(fid, key);
+            }
             if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='aimage_edits')", [], |row| row.get::<_, bool>(0)).map_err(|e| e.to_string())? {
                 let mut stmt = conn.prepare("SELECT json_extract(active, '$.version.id') FROM aimage_edits WHERE active IS NOT NULL")
                     .map_err(|e| e.to_string())?;
                 let ids = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
                 keys.extend(ids.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?);
             }
-            Ok(keys)
+            Ok((valid_file_keys, keys))
         };
-        let referenced_keys = if target_library_id == Self::get_current_library_id() {
+        let (valid_file_keys, referenced_keys) = if target_library_id == Self::get_current_library_id() {
             read_keys(&*open_conn()?)?
         } else {
             let _lease = t_storage::DbConnectionLease::acquire()?;
@@ -9807,20 +9816,33 @@ impl AThumb {
             read_keys(&conn)?
         };
 
-        let _cache_access = crate::t_cache_storage::access()?;
-        let cache_root = crate::t_cache_storage::root()?.join(&target_library_id);
-        if !cache_root.is_dir() {
-            return Ok(ThumbnailCacheCleanupResult {
-                files_removed: 0,
-                bytes_freed: 0,
-            });
-        }
-
         let mut result = ThumbnailCacheCleanupResult {
             files_removed: 0,
             bytes_freed: 0,
         };
-        for entry in WalkDir::new(cache_root).into_iter().filter_map(|entry| entry.ok()) {
+
+        // 1. Clean orphaned/stale rows from `thumbnails.db` and reclaim freed pages.
+        if let Ok(store) = crate::t_thumb_db::store_for_library(&target_library_id) {
+            if let Ok((removed, freed)) = store.clean_orphans(valid_file_keys) {
+                result.files_removed = result.files_removed.saturating_add(removed);
+                result.bytes_freed = result.bytes_freed.saturating_add(freed);
+            }
+        }
+
+        // 2. Sweep any leftover legacy loose files and unreferenced edit caches,
+        //    never touching `{target_library_id}/thumbnails/thumbnails.db`.
+        let _cache_access = crate::t_cache_storage::access()?;
+        let cache_root = crate::t_cache_storage::root()?.join(&target_library_id);
+        if !cache_root.is_dir() {
+            return Ok(result);
+        }
+        let thumb_db_dir = cache_root.join(crate::t_thumb_db::THUMB_DB_DIR_NAME);
+
+        for entry in WalkDir::new(&cache_root)
+            .into_iter()
+            .filter_entry(|e| e.path() != thumb_db_dir)
+            .filter_map(|entry| entry.ok())
+        {
             if !entry.file_type().is_file() { continue; }
             let edited = entry.path().parent().and_then(Path::file_name)
                 .is_some_and(|name| name == "edit-thumbnails" || name == "edit-previews");
@@ -9917,6 +9939,12 @@ impl AThumb {
         }
 
         let library_id = Self::get_current_library_id();
+        // `thumbnails.db` is keyed by `file_id` (album-independent): O(1) no-op once migrated.
+        if crate::t_thumb_db::store_for_library(&library_id)
+            .is_ok_and(|store| store.is_legacy_migrated())
+        {
+            return;
+        }
         for thumb_key in thumb_keys {
             if let Err(error) =
                 Self::relocate_thumb_cache_for_key(&library_id, thumb_key, old_album_id, new_album_id)
@@ -9935,10 +9963,15 @@ impl AThumb {
             return Ok(());
         }
 
+        let library_id = Self::get_current_library_id();
+        if crate::t_thumb_db::store_for_library(&library_id)
+            .is_ok_and(|store| store.is_legacy_migrated())
+        {
+            return Ok(());
+        }
         let Some(thumb_key) = Self::fetch_thumb_key(file_id)? else {
             return Ok(());
         };
-        let library_id = Self::get_current_library_id();
         Self::relocate_thumb_cache_for_key(&library_id, &thumb_key, old_album_id, new_album_id)
     }
 
@@ -10091,50 +10124,70 @@ impl AThumb {
     //     )
     // }
 
-    /// insert a thumbnail into db
-    fn insert(&self) -> Result<usize, String> {
+    /// insert a thumbnail into db and return its row id
+    fn insert_returning_id(&self) -> Result<i64, String> {
         let conn = open_conn()?;
-        let result = conn
-            .execute(
-                "INSERT OR REPLACE INTO athumbs (file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at) 
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    self.file_id,
-                    self.error_code,
-                    self.thumb_data,
-                    self.thumb_key,
-                    self.thumb_mtime,
-                    self.thumb_size,
-                    self.updated_at,
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(result) // 0: already exists, ignore, 1: inserted
+        conn.execute(
+            "INSERT OR REPLACE INTO athumbs (file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at) 
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                self.file_id,
+                self.error_code,
+                self.thumb_data,
+                self.thumb_key,
+                self.thumb_mtime,
+                self.thumb_size,
+                self.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
     }
 
-    fn hydrate_output_bytes_for_library(mut thumb: Self, library_id: &str) -> Result<Self, String> {
+    fn encode_thumb_base64(data: &[u8]) -> Option<String> {
+        matches!(Self::cache_extension(data), Some("jpg" | "png"))
+            .then(|| general_purpose::STANDARD.encode(data))
+    }
+
+    fn hydrate_raw_bytes_for_library(mut thumb: Self, library_id: &str) -> Result<Self, String> {
         if thumb.thumb_data.is_none() {
             if let Some(key) = thumb.thumb_key.as_ref() {
-                if let Some(file) = AFile::get_file_info(thumb.file_id)? {
-                    if let Some(album_id) = file.album_id {
-                        let extension = file
-                            .file_path
-                            .as_deref()
-                            .is_some_and(t_image::should_use_png_thumbnail)
-                            .then_some("png")
-                            .unwrap_or("jpg");
-                        thumb.thumb_data =
-                            Self::read_thumb_cache_bytes(library_id, album_id, key, extension)?;
+                let store = crate::t_thumb_db::store_for_library(library_id)?;
+                if let Some(stored) = store.get(thumb.file_id)? {
+                    if stored.thumb_key == *key {
+                        thumb.thumb_data = Some((*stored.data).clone());
+                    }
+                }
+                // Fallback to legacy loose files only until one-shot migration completes.
+                if thumb.thumb_data.is_none() && !store.is_legacy_migrated() {
+                    if let Some(file) = AFile::get_file_info(thumb.file_id)? {
+                        if let Some(album_id) = file.album_id {
+                            let extension = file
+                                .file_path
+                                .as_deref()
+                                .is_some_and(t_image::should_use_png_thumbnail)
+                                .then_some("png")
+                                .unwrap_or("jpg");
+                            if let Some(bytes) =
+                                Self::read_thumb_cache_bytes(library_id, album_id, key, extension)?
+                            {
+                                let mime = crate::t_protocol::detect_image_mime(&bytes).to_string();
+                                let _ = store.put_async(crate::t_thumb_db::StoredThumb {
+                                    file_id: thumb.file_id,
+                                    thumb_key: key.clone(),
+                                    mime_type: mime,
+                                    thumb_size: thumb.thumb_size.unwrap_or(512),
+                                    thumb_mtime: thumb.thumb_mtime,
+                                    updated_at: thumb.updated_at.unwrap_or_else(Self::now_ts),
+                                    data: std::sync::Arc::new(bytes.clone()),
+                                });
+                                thumb.thumb_data = Some(bytes);
+                            }
+                        }
                     }
                 }
             }
         }
-        thumb.thumb_data_base64 = thumb
-            .thumb_data
-            .as_ref()
-            // Other cache formats use the thumbnail protocol, which sends their MIME type.
-            .filter(|data| matches!(Self::cache_extension(data), Some("jpg" | "png")))
-            .map(|data| general_purpose::STANDARD.encode(data));
         Ok(thumb)
     }
 
@@ -10151,6 +10204,16 @@ impl AThumb {
             return Some(bytes.clone());
         }
         let key = row.thumb_key.as_deref()?;
+        if let Ok(store) = crate::t_thumb_db::store_for_library(library_id) {
+            if let Ok(Some(stored)) = store.get(row.file_id) {
+                if stored.thumb_key == key && !stored.data.is_empty() {
+                    return Some((*stored.data).clone());
+                }
+            }
+            if store.is_legacy_migrated() {
+                return None;
+            }
+        }
         let album_id = row.album_id?;
         let extension = if t_image::should_use_png_thumbnail(&row.name) {
             "png"
@@ -10164,7 +10227,7 @@ impl AThumb {
     }
 
     pub(crate) fn cached_montage_bytes(file_id: i64, path: &str, orientation: i32, options: RawDisplayOptions) -> Option<Vec<u8>> {
-        let thumb = Self::fetch(file_id).ok()??;
+        let thumb = Self::fetch_raw(file_id).ok()??;
         if thumb.error_code != 0 || thumb.is_stale(path) || thumb.raw_display_is_stale(path, orientation, options) {
             return None;
         }
@@ -10255,7 +10318,17 @@ impl AThumb {
         if has_blob {
             return Ok(true);
         }
-        let (Some(album), Some(key)) = (file.album_id, self.thumb_key.as_deref()) else {
+        let Some(key) = self.thumb_key.as_deref() else {
+            return Ok(false);
+        };
+        let store = crate::t_thumb_db::store_for_library(library_id)?;
+        if store.has_key(self.file_id, key)? {
+            return Ok(true);
+        }
+        if store.is_legacy_migrated() {
+            return Ok(false);
+        }
+        let Some(album) = file.album_id else {
             return Ok(false);
         };
         let _access = crate::t_cache_storage::access()?;
@@ -10332,6 +10405,8 @@ impl AThumb {
         size: u32,
         options: RawDisplayOptions,
         cache_access_ok: bool,
+        db_thumb_keys: Option<&HashMap<i64, String>>,
+        legacy_migrated: bool,
     ) -> Result<bool, String> {
         if !album_accessible || !content_is_readable {
             return Ok(false);
@@ -10373,12 +10448,21 @@ impl AThumb {
         if thumb.has_blob {
             return Ok(false);
         }
-        if !cache_access_ok {
-            return Ok(true);
-        }
         let Some(key) = thumb.thumb_key.as_deref() else {
             return Ok(true);
         };
+        if db_thumb_keys
+            .and_then(|keys| keys.get(&row.id))
+            .is_some_and(|cached_key| cached_key == key)
+        {
+            return Ok(false);
+        }
+        if legacy_migrated {
+            return Ok(true);
+        }
+        if !cache_access_ok {
+            return Ok(true);
+        }
         for ext in Self::CACHE_EXTENSIONS {
             let path = Self::get_thumb_cache_path_for_key(library_id, album_id, key, ext)?;
             if Self::cache_path_present(&path)? {
@@ -10393,7 +10477,12 @@ impl AThumb {
         Self::fetch_for_library(file_id, &library_id)
     }
 
-    pub fn fetch_for_library(file_id: i64, library_id: &str) -> Result<Option<Self>, String> {
+    pub(crate) fn fetch_raw(file_id: i64) -> Result<Option<Self>, String> {
+        let library_id = Self::get_current_library_id();
+        Self::fetch_raw_for_library(file_id, &library_id)
+    }
+
+    pub(crate) fn fetch_raw_for_library(file_id: i64, library_id: &str) -> Result<Option<Self>, String> {
         let conn = open_conn()?;
         let result = conn
             .query_row(
@@ -10417,7 +10506,19 @@ impl AThumb {
             .optional()
             .map_err(|e| e.to_string())?;
         result
-            .map(|thumb| Self::hydrate_output_bytes_for_library(thumb, library_id))
+            .map(|thumb| Self::hydrate_raw_bytes_for_library(thumb, library_id))
+            .transpose()
+    }
+
+    pub fn fetch_for_library(file_id: i64, library_id: &str) -> Result<Option<Self>, String> {
+        Self::fetch_raw_for_library(file_id, library_id)?
+            .map(|mut thumb| {
+                thumb.thumb_data_base64 = thumb
+                    .thumb_data
+                    .as_deref()
+                    .and_then(Self::encode_thumb_base64);
+                Ok(thumb)
+            })
             .transpose()
     }
 
@@ -10461,12 +10562,43 @@ impl AThumb {
             })
             .map_err(|e| e.to_string())?;
 
-        let mut thumbs = HashMap::with_capacity(file_ids.len());
+        let mut fetched_rows: Vec<Self> = Vec::with_capacity(file_ids.len());
+        let mut need_db_ids: Vec<i64> = Vec::new();
         for row in rows {
-            let thumb = Self::hydrate_output_bytes_for_library(
-                row.map_err(|e| e.to_string())?,
-                library_id,
-            )?;
+            let thumb = row.map_err(|e| e.to_string())?;
+            if thumb.thumb_data.is_none() && thumb.thumb_key.is_some() {
+                need_db_ids.push(thumb.file_id);
+            }
+            fetched_rows.push(thumb);
+        }
+
+        // Batch-fetch all missing BLOBs in ONE query from `thumbnails.db`.
+        let store = crate::t_thumb_db::store_for_library(library_id)?;
+        let db_blobs = if need_db_ids.is_empty() {
+            HashMap::new()
+        } else {
+            store.get_many(&need_db_ids)?
+        };
+        let legacy_migrated = store.is_legacy_migrated();
+
+        let mut thumbs = HashMap::with_capacity(fetched_rows.len());
+        for mut thumb in fetched_rows {
+            if thumb.thumb_data.is_none() {
+                if let Some(key) = thumb.thumb_key.as_ref() {
+                    if let Some(stored) = db_blobs.get(&thumb.file_id) {
+                        if stored.thumb_key == *key {
+                            thumb.thumb_data = Some((*stored.data).clone());
+                        }
+                    }
+                    if thumb.thumb_data.is_none() && !legacy_migrated {
+                        thumb = Self::hydrate_raw_bytes_for_library(thumb, library_id)?;
+                    }
+                }
+            }
+            thumb.thumb_data_base64 = thumb
+                .thumb_data
+                .as_deref()
+                .and_then(Self::encode_thumb_base64);
             thumbs.insert(thumb.file_id, thumb);
         }
         Ok(thumbs)
@@ -10561,21 +10693,35 @@ impl AThumb {
                 return Ok(Some(athumb));
             }
         }
+        let mut stored_bytes: Option<Vec<u8>> = None;
         if athumb.error_code == 0 {
             if let Ok(mut failures) = REFRESH_FAILURES.get_or_init(|| Mutex::new(HashMap::new())).lock() {
                 failures.remove(&refresh_failure_key("thumbnail", file_id));
             }
-            if let (Some(data), Some(key)) = (athumb.thumb_data.as_ref(), athumb.thumb_key.as_ref())
-            {
-                let album_id = Self::get_file_album_id(file_id)?
-                    .ok_or_else(|| format!("Album not found for thumbnail file: {}", file_id))?;
-                Self::write_thumb_cache_bytes(library_id, album_id, key, data)?;
-                athumb.thumb_data = None;
+            if let (Some(data), Some(key)) = (athumb.thumb_data.take(), athumb.thumb_key.as_ref()) {
+                let _ = Self::cache_extension(&data).ok_or("Invalid thumbnail data")?;
+                let mime_type = crate::t_protocol::detect_image_mime(&data).to_string();
+                let store = crate::t_thumb_db::store_for_library(library_id)?;
+                store.put_async(crate::t_thumb_db::StoredThumb {
+                    file_id,
+                    thumb_key: key.clone(),
+                    mime_type,
+                    thumb_size: athumb.thumb_size.unwrap_or(thumbnail_size as i64),
+                    thumb_mtime: athumb.thumb_mtime,
+                    updated_at: athumb.updated_at.unwrap_or_else(Self::now_ts),
+                    data: std::sync::Arc::new(data.clone()),
+                })?;
+                stored_bytes = Some(data);
             }
         }
 
-        athumb.insert()?;
-        Self::fetch_for_library(file_id, library_id)
+        let row_id = athumb.insert_returning_id()?;
+        athumb.id = Some(row_id);
+        athumb.thumb_data_base64 = stored_bytes
+            .as_deref()
+            .and_then(Self::encode_thumb_base64);
+        athumb.thumb_data = stored_bytes;
+        Ok(Some(athumb))
     }
 
     /// Browsing only fills missing cache entries. Source changes and explicit
@@ -10587,6 +10733,21 @@ impl AThumb {
         album_accessible: bool,
     ) -> Result<Option<Self>, String> {
         Self::fetch(file_id)?
+            .map(|thumb| Self::resolve_fetched_thumb_if_available(
+                thumb, file_path, force_regenerate, album_accessible,
+            ))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// Same as [`get_thumb_if_available`], without base64-encoding the thumbnail bytes.
+    pub(crate) fn get_thumb_raw_if_available(
+        file_id: i64,
+        file_path: &str,
+        force_regenerate: bool,
+        album_accessible: bool,
+    ) -> Result<Option<Self>, String> {
+        Self::fetch_raw(file_id)?
             .map(|thumb| Self::resolve_fetched_thumb_if_available(
                 thumb, file_path, force_regenerate, album_accessible,
             ))
@@ -10842,11 +11003,19 @@ impl AThumb {
 
     /// delete a thumbnail from db
     pub fn delete(file_id: i64) -> Result<usize, String> {
-        if let Ok(Some(key)) = Self::fetch_thumb_key(file_id) {
-            let library_id = Self::get_current_library_id();
-            if let Ok(Some(file)) = AFile::get_file_info(file_id) {
-                if let Some(album_id) = file.album_id {
-                    Self::delete_thumb_cache_for_key(&library_id, album_id, &key);
+        let library_id = Self::get_current_library_id();
+        let legacy_migrated = if let Ok(store) = crate::t_thumb_db::store_for_library(&library_id) {
+            let _ = store.delete_many_async(vec![file_id]);
+            store.is_legacy_migrated()
+        } else {
+            false
+        };
+        if !legacy_migrated {
+            if let Ok(Some(key)) = Self::fetch_thumb_key(file_id) {
+                if let Ok(Some(file)) = AFile::get_file_info(file_id) {
+                    if let Some(album_id) = file.album_id {
+                        Self::delete_thumb_cache_for_key(&library_id, album_id, &key);
+                    }
                 }
             }
         }
@@ -12936,7 +13105,7 @@ impl Person {
 
         // Helper to load thumbnail from cache-backed thumbnail storage
         let load_thumbnail = || -> Option<(image::DynamicImage, u32, u32)> {
-            let data = AThumb::fetch(file_id).ok()??.thumb_data?;
+            let data = AThumb::fetch_raw(file_id).ok()??.thumb_data?;
             let img = image::load_from_memory(&data).ok()?;
             let (w, h) = img.dimensions();
             Some((img, w, h))
@@ -19718,7 +19887,7 @@ mod people_management_tests {
     fn pending_embedding_rows_join_thumbnails_and_read_cache_without_base64() {
         let (_catalog, folder_id, _path) = fixture();
         let conn = open_conn().unwrap();
-        let album_id: i64 = conn
+        let _album_id: i64 = conn
             .query_row("SELECT album_id FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0))
             .unwrap();
         let library_id = AThumb::get_current_library_id();
@@ -19741,7 +19910,19 @@ mod people_management_tests {
 
         let cache_bytes = b"\xff\xd8\xff\xe0cached-jpg\xff\xd9".to_vec();
         let thumb_key = format!("test-embed-cache-{}", img_with_cache);
-        AThumb::write_thumb_cache_bytes(&library_id, album_id, &thumb_key, &cache_bytes).unwrap();
+        let store = crate::t_thumb_db::store_for_library(&library_id).unwrap();
+        store
+            .put_async(crate::t_thumb_db::StoredThumb {
+                file_id: img_with_cache,
+                thumb_key: thumb_key.clone(),
+                mime_type: "image/jpeg".to_string(),
+                thumb_size: 512,
+                thumb_mtime: None,
+                updated_at: 1,
+                data: Arc::new(cache_bytes.clone()),
+            })
+            .unwrap();
+        store.flush().unwrap();
         conn.execute(
             "INSERT INTO athumbs (file_id, error_code, thumb_data, thumb_key) VALUES (?1, 0, NULL, ?2)",
             params![img_with_cache, thumb_key],
