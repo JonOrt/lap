@@ -1033,7 +1033,7 @@ pub async fn switch_library(app_handle: tauri::AppHandle, id: String) -> Result<
     if corrupted {
         return Ok(());
     }
-    crate::t_thumb_db::trigger_legacy_migration_if_needed(&switch_target);
+    crate::t_thumb_db::trigger_legacy_migration_if_needed(Some(app_handle.clone()), &switch_target);
     t_utils::restore_album_scopes(&app_handle)?;
     tauri::async_runtime::spawn_blocking(|| -> Result<(), String> {
         let mut albums = Album::get_all_albums()
@@ -7617,6 +7617,17 @@ pub async fn dedup_delete(
 // ----------------------------------------------------------------------------
 // Backup / Restore Commands
 // ----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_thumb_cache_migration_status(
+    library_id: Option<String>,
+) -> Result<Option<crate::t_thumb_db::ThumbCacheMigrationProgressPayload>, String> {
+    let lib_id = match library_id.filter(|id| !id.is_empty()) {
+        Some(id) => id,
+        None => t_config::current_library_id()?,
+    };
+    Ok(crate::t_thumb_db::get_legacy_migration_progress(&lib_id))
+}
 
 #[tauri::command]
 pub fn get_db_storage_info() -> Result<Vec<t_storage::DbStorageInfo>, String> {

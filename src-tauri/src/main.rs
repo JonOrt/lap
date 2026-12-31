@@ -577,6 +577,7 @@ async fn main() {
             t_video::clear_video_cache,
             // backup / restore
             t_cmds::get_db_storage_info,
+            t_cmds::get_thumb_cache_migration_status,
             t_cmds::backup_databases,
             t_cmds::parse_backup_file,
             t_cmds::restore_databases,
@@ -589,7 +590,10 @@ async fn main() {
                 tauri::RunEvent::Ready => {
                     t_log::info("app", "Application ready");
                     if let Ok(lib_id) = t_config::current_library_id() {
-                        t_thumb_db::trigger_legacy_migration_if_needed(&lib_id);
+                        t_thumb_db::trigger_legacy_migration_if_needed(
+                            Some(app_handle.clone()),
+                            &lib_id,
+                        );
                     }
                     if aptabase_enabled {
                         let age_bucket = t_config::get_or_init_install_age_bucket();

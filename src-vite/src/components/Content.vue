@@ -797,7 +797,7 @@ import { getAlbum, getAllAlbums, recountAlbum, getQueryCountAndSum as apiGetQuer
          moveFile, moveFileOutsideLibrary, copyFile, withFileTransferBatch, batchDeleteFiles, getFileThumb, getFileThumbById, getFileThumbs, getFileInfo,
          setFileRotate, setFileFavorite, setFileRating, setFileCullingFlag, batchUpdateFileMetadata, getTagsForFile, searchSimilarImages, generateEmbedding,
          getAllTags, getTagName, indexAlbum, listenIndexProgress, listenIndexFinished, setAlbumCover, setDesktopWallpaper,
-         updateFileInfo, refreshFileInfo, changeVideoThumbnail, getSupportedFormatExtensions, importFiles, importUrl, importFileBytes, getDragPayload, importClipboard, addFileToDb, checkFileExists, checkFileAccessibility, isCloudOnlyFile, selectFolder, getFacesForFile, listenFaceIndexProgress, listenEmbeddingProgress,
+         updateFileInfo, refreshFileInfo, changeVideoThumbnail, getSupportedFormatExtensions, importFiles, importUrl, importFileBytes, getDragPayload, importClipboard, addFileToDb, checkFileExists, checkFileAccessibility, isCloudOnlyFile, selectFolder, getFacesForFile, listenFaceIndexProgress, listenEmbeddingProgress, listenThumbCacheMigrationProgress, getThumbCacheMigrationStatus,
          openFilesWithApp, getAppConfig, setLastSelectedItemIndex,
          dedupDelete, getQueryFilePosition as apiGetQueryFilePosition, getFolderSearchExcluded,
          listCollections, createCollection, addFilesToCollection, removeFilesFromCollection, getFileCollections, getCollectionCountAndSum as apiGetCollectionCountAndSum, getCollectionFiles as apiGetCollectionFiles, getCollectionGroupedQueryRows as apiGetCollectionGroupedQueryRows, getCollectionGroupFileIds as apiGetCollectionGroupFileIds, getCollectionQueryFileIds as apiGetCollectionQueryFileIds, isDirectoryAccessible, checkAlbumAccessibility, addTagToFile, saveXmpMetadata, readXmpMetadata } from '@/common/api';
@@ -4854,8 +4854,23 @@ let unlistenMontage: (() => void) | null = null;
 let unlistenFaceIndexProgress: (() => void) | null = null;
 let unlistenEmbeddingProgress: (() => void) | null = null;
 const bgEmbedding = ref({ active: false, done: 0, total: 0 });
-watch(() => libConfig._libraryId, () => {
+let unlistenThumbMigrationProgress: (() => void) | null = null;
+const bgThumbMigration = ref({ active: false, done: 0, total: 0 });
+async function syncThumbMigrationStatus(libraryId?: string) {
+  const status = await getThumbCacheMigrationStatus(libraryId || libConfig._libraryId || null);
+  if (status && status.active && (!libConfig._libraryId || !status.library_id || status.library_id === libConfig._libraryId)) {
+    bgThumbMigration.value = {
+      active: true,
+      done: Number(status.done || 0),
+      total: Number(status.total || 0),
+    };
+  } else {
+    bgThumbMigration.value = { active: false, done: 0, total: 0 };
+  }
+}
+watch(() => libConfig._libraryId, (newLibId) => {
   bgEmbedding.value = { active: false, done: 0, total: 0 };
+  void syncThumbMigrationStatus(newLibId);
 });
 let unlistenLibraryTotalRefreshed: (() => void) | null = null;
 let unlistenImportFilesAdded: (() => void) | null = null;
@@ -6422,28 +6437,30 @@ const showBackgroundScanningIcon = computed(() =>
   Number(libConfig.index.status || 0) !== 2
 );
 
-const statusBarScanMode = computed<'none' | 'current' | 'waiting' | 'background' | 'paused' | 'embedding'>(() => {
+const statusBarScanMode = computed<'none' | 'current' | 'waiting' | 'background' | 'paused' | 'embedding' | 'thumb_migration'>(() => {
   if (config.main.sidebarIndex === SIDEBAR.ALBUM) {
     if (selectedAlbumScanState.value === 'scanning') return 'current';
     if (selectedAlbumScanState.value === 'queued') return 'waiting';
     if (selectedAlbumScanState.value === 'paused') return 'paused';
     if (showBackgroundScanningIcon.value) return 'background';
+    if (bgThumbMigration.value.active) return 'thumb_migration';
     if (bgEmbedding.value.active) return 'embedding';
     return 'none';
   }
   if (isOtherTabScanning.value) return 'background';
+  if (bgThumbMigration.value.active) return 'thumb_migration';
   if (bgEmbedding.value.active) return 'embedding';
   return 'none';
 });
 
 const statusBarShowUpdateIcon = computed(() =>
-  selectedAlbumScanIcon.value !== 'none' || statusBarScanMode.value === 'background' || statusBarScanMode.value === 'embedding'
+  selectedAlbumScanIcon.value !== 'none' || statusBarScanMode.value === 'background' || statusBarScanMode.value === 'embedding' || statusBarScanMode.value === 'thumb_migration'
 );
 const statusBarUpdateIcon = computed<'update' | 'dot'>(() =>
-  (statusBarScanMode.value === 'background' || statusBarScanMode.value === 'embedding') ? 'update' : selectedAlbumScanIcon.value === 'dot' ? 'dot' : 'update'
+  (statusBarScanMode.value === 'background' || statusBarScanMode.value === 'embedding' || statusBarScanMode.value === 'thumb_migration') ? 'update' : selectedAlbumScanIcon.value === 'dot' ? 'dot' : 'update'
 );
 const statusBarIsUpdateAnimating = computed(() =>
-  statusBarScanMode.value === 'background' || statusBarScanMode.value === 'embedding' || selectedAlbumScanAnimating.value
+  statusBarScanMode.value === 'background' || statusBarScanMode.value === 'embedding' || statusBarScanMode.value === 'thumb_migration' || selectedAlbumScanAnimating.value
 );
 
 const statusBarScanText = computed(() => {
@@ -6454,6 +6471,11 @@ const statusBarScanText = computed(() => {
   const searchTotal = Number(libConfig.index.searchTotal || 0).toLocaleString();
   const phase = String(libConfig.index.phase || 'discovering');
 
+  if (statusBarScanMode.value === 'thumb_migration') {
+    return (localeMsg.value.search.index.migrating_thumb_cache || 'Optimizing thumbnail cache... {count} / {total}')
+      .replace('{count}', Number(bgThumbMigration.value.done || 0).toLocaleString())
+      .replace('{total}', Number(bgThumbMigration.value.total || 0).toLocaleString());
+  }
   if (statusBarScanMode.value === 'embedding') {
     return (localeMsg.value.search.index.preparing_search || 'Preparing search... {count} / {total}')
       .replace('{count}', Number(bgEmbedding.value.done || 0).toLocaleString())
@@ -7579,6 +7601,21 @@ onMounted( async() => {
       total: Number(payload.total || 0),
     };
   });
+
+  // One-shot legacy thumbnail cache migration progress listener
+  unlistenThumbMigrationProgress = await listenThumbCacheMigrationProgress((event: any) => {
+    const payload = event?.payload;
+    if (!payload) return;
+    if (payload.library_id && libConfig._libraryId && payload.library_id !== libConfig._libraryId) {
+      return;
+    }
+    bgThumbMigration.value = {
+      active: Boolean(payload.active),
+      done: Number(payload.done || 0),
+      total: Number(payload.total || 0),
+    };
+  });
+  void syncThumbMigrationStatus();
 });
 
 function restoreInitialSelectionIfNeeded() {
@@ -7629,6 +7666,7 @@ onBeforeUnmount(() => {
   if (unlistenAlbumUpdated) unlistenAlbumUpdated();
   if (unlistenFaceIndexProgress) unlistenFaceIndexProgress();
   if (unlistenEmbeddingProgress) unlistenEmbeddingProgress();
+  if (unlistenThumbMigrationProgress) unlistenThumbMigrationProgress();
   if (unlistenImportFilesToFolder) unlistenImportFilesToFolder();
   if (unlistenPasteClipboard) unlistenPasteClipboard();
   if (domDragEnter) document.removeEventListener('dragenter', domDragEnter);

@@ -8,6 +8,7 @@
 
 use once_cell::sync::Lazy;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params, params_from_iter};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tauri::Emitter;
 
 use crate::{t_cache_storage, t_protocol};
 
@@ -29,6 +31,17 @@ const READ_POOL_MAX_CONNS: usize = 8;
 const RAM_LRU_MAX_BYTES: usize = 48 * 1024 * 1024;
 const LEGACY_MIGRATION_BATCH_SIZE: usize = 256;
 const LEGACY_EXTENSIONS: [&str; 6] = ["jpg", "png", "gif", "webp", "bmp", "avif"];
+const AUTO_RECLAIM_FREELIST_THRESHOLD_PAGES: i64 = 128; // 128 * 16 KiB = 2 MiB
+const UNLINK_LOCK_RETRY_DELAYS_MS: [u64; 3] = [15, 40, 100];
+const MIGRATION_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ThumbCacheMigrationProgressPayload {
+    pub library_id: String,
+    pub done: u64,
+    pub total: u64,
+    pub active: bool,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct StoredThumb {
@@ -47,6 +60,7 @@ pub(crate) struct LegacyMigrationStats {
     pub migrated_bytes: u64,
     pub inline_migrated: u64,
     pub orphans_removed: u64,
+    pub deferred_unlinks: u64,
 }
 
 #[derive(Default)]
@@ -740,6 +754,29 @@ fn open_readonly_connection(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Drain all rows of `PRAGMA incremental_vacuum` — SQLite frees pages across
+/// `sqlite3_step` calls, whereas `execute_batch` only steps once per statement.
+fn run_incremental_vacuum(conn: &Connection, max_pages: Option<i64>) {
+    let sql = match max_pages {
+        Some(n) => format!("PRAGMA incremental_vacuum({n})"),
+        None => "PRAGMA incremental_vacuum".to_string(),
+    };
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(_)) = rows.next() {}
+        }
+    }
+}
+
+fn run_wal_checkpoint_truncate(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA wal_checkpoint(TRUNCATE)")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    while rows.next().map_err(|e| e.to_string())?.is_some() {}
+    Ok(())
+}
+
 fn writer_loop(
     mut conn: Connection,
     rx: mpsc::Receiver<WriteCommand>,
@@ -821,6 +858,18 @@ fn writer_loop(
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
+
+        // Automatically reclaim disk space incrementally after bulk deletes so
+        // removing albums or large selections shrinks `thumbnails.db` without
+        // blocking on a full VACUUM.
+        if !latest_delete.is_empty() {
+            let freelist_pages: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            if freelist_pages >= AUTO_RECLAIM_FREELIST_THRESHOLD_PAGES {
+                run_incremental_vacuum(&conn, Some(freelist_pages.min(512)));
+            }
+        }
 
         ram.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -967,10 +1016,8 @@ fn writer_loop(
                                 }
                             }
                             tx.commit().map_err(|e| e.to_string())?;
-                            let _ = conn.execute_batch(
-                                "PRAGMA incremental_vacuum;
-                                 PRAGMA wal_checkpoint(TRUNCATE);",
-                            );
+                            run_incremental_vacuum(&conn, None);
+                            let _ = run_wal_checkpoint_truncate(&conn);
                         }
                         Ok((removed, bytes_freed))
                     })();
@@ -980,14 +1027,11 @@ fn writer_loop(
                     let _ = reply.send(flush_res);
                 }
                 WriteCommand::Checkpoint(reply) => {
-                    let res = flush_res.and_then(|()| {
-                        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                            .map_err(|e| e.to_string())
-                    });
+                    let res = flush_res.and_then(|()| run_wal_checkpoint_truncate(&conn));
                     let _ = reply.send(res);
                 }
                 WriteCommand::Shutdown(reply) => {
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                    let _ = run_wal_checkpoint_truncate(&conn);
                     drop(conn);
                     let _ = reply.send(());
                     return;
@@ -1004,6 +1048,88 @@ static THUMB_STORES: Lazy<Mutex<HashMap<(PathBuf, String), Arc<ThumbStore>>>> =
 /// Libraries currently executing the one-shot legacy loose-file migration.
 static ACTIVE_LEGACY_MIGRATIONS: Lazy<Mutex<HashSet<String>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
+
+/// Latest progress snapshot per library so the frontend can sync on mount or library switch.
+static ACTIVE_MIGRATION_PROGRESS: Lazy<Mutex<HashMap<String, ThumbCacheMigrationProgressPayload>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn get_legacy_migration_progress(
+    library_id: &str,
+) -> Option<ThumbCacheMigrationProgressPayload> {
+    ACTIVE_MIGRATION_PROGRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(library_id)
+        .cloned()
+}
+
+fn publish_migration_progress(
+    app_handle: Option<&tauri::AppHandle>,
+    payload: ThumbCacheMigrationProgressPayload,
+) {
+    {
+        let mut map = ACTIVE_MIGRATION_PROGRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if payload.active {
+            map.insert(payload.library_id.clone(), payload.clone());
+        } else {
+            map.remove(&payload.library_id);
+        }
+    }
+    if let Some(app) = app_handle {
+        let _ = app.emit("thumbnail_cache_migration_progress", &payload);
+    }
+}
+
+fn is_transient_unlink_lock_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(16)) {
+        return true;
+    }
+    false
+}
+
+/// Remove a migrated legacy file, retrying briefly on transient OS file locks
+/// (such as Windows Defender or desktop indexers). Returns `Ok(true)` if removed
+/// or already absent, `Ok(false)` if still locked after retries.
+fn remove_file_with_lock_retry(path: &Path) -> Result<bool, std::io::Error> {
+    for (attempt, delay_ms) in std::iter::once(0u64)
+        .chain(UNLINK_LOCK_RETRY_DELAYS_MS.iter().copied())
+        .enumerate()
+    {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err) if is_transient_unlink_lock_error(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+fn remove_dir_with_lock_retry(path: &Path) {
+    for (attempt, delay_ms) in [0u64, 25u64].into_iter().enumerate() {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::remove_dir(path) {
+            Ok(()) => return,
+            Err(err) if is_transient_unlink_lock_error(&err) => continue,
+            Err(_) => return,
+        }
+    }
+}
 
 #[cfg(windows)]
 fn normalize_sqlite_path(path: PathBuf) -> PathBuf {
@@ -1122,7 +1248,10 @@ pub(crate) fn has_active_legacy_migrations() -> bool {
 
 /// Spawn a non-blocking one-shot legacy cache migration for `library_id` if
 /// `thumbnails.db` has not yet recorded `legacy_migrated = '1'`.
-pub(crate) fn trigger_legacy_migration_if_needed(library_id: &str) {
+pub(crate) fn trigger_legacy_migration_if_needed(
+    app_handle: Option<tauri::AppHandle>,
+    library_id: &str,
+) {
     let Ok(store) = store_for_library(library_id) else {
         return;
     };
@@ -1143,20 +1272,62 @@ pub(crate) fn trigger_legacy_migration_if_needed(library_id: &str) {
         .spawn(move || {
             crate::t_utils::set_background_thread_qos();
             let started = Instant::now();
-            match migrate_legacy_cache_for_library(&lib_id, &store) {
+            let mut last_emit = Instant::now() - MIGRATION_PROGRESS_EMIT_INTERVAL;
+            let mut emitted_active = false;
+            let mut last_total = 0u64;
+            let res = migrate_legacy_cache_for_library_with_progress(
+                &lib_id,
+                &store,
+                |done, total| {
+                    if total == 0 {
+                        return;
+                    }
+                    last_total = total;
+                    if !emitted_active
+                        || done >= total
+                        || last_emit.elapsed() >= MIGRATION_PROGRESS_EMIT_INTERVAL
+                    {
+                        emitted_active = true;
+                        last_emit = Instant::now();
+                        publish_migration_progress(
+                            app_handle.as_ref(),
+                            ThumbCacheMigrationProgressPayload {
+                                library_id: lib_id.clone(),
+                                done: done.min(total),
+                                total,
+                                active: true,
+                            },
+                        );
+                    }
+                },
+            );
+            if emitted_active {
+                publish_migration_progress(
+                    app_handle.as_ref(),
+                    ThumbCacheMigrationProgressPayload {
+                        library_id: lib_id.clone(),
+                        done: last_total,
+                        total: last_total,
+                        active: false,
+                    },
+                );
+            }
+            match res {
                 Ok(stats) => {
                     if stats.migrated_files > 0
                         || stats.inline_migrated > 0
                         || stats.orphans_removed > 0
+                        || stats.deferred_unlinks > 0
                     {
                         let msg = format!(
-                            "Migrated thumbnail cache for library '{}' in {:.2}s: {} loose files ({:.1} MiB), {} inline blobs, {} orphans removed",
+                            "Migrated thumbnail cache for library '{}' in {:.2}s: {} loose files ({:.1} MiB), {} inline blobs, {} orphans removed, {} deferred unlinks",
                             lib_id,
                             started.elapsed().as_secs_f64(),
                             stats.migrated_files,
                             stats.migrated_bytes as f64 / (1024.0 * 1024.0),
                             stats.inline_migrated,
-                            stats.orphans_removed
+                            stats.orphans_removed,
+                            stats.deferred_unlinks
                         );
                         crate::t_log::info("thumb_db", &msg);
                         eprintln!("[thumb_db] {msg}");
@@ -1182,10 +1353,14 @@ fn is_two_hex_dir_name(name: &str) -> bool {
 /// One-shot, crash-safe, resumable migration of a library's legacy loose thumbnail
 /// files (`{cache_root}/{library_id}/{album_id}/{00..ff}/{key}.{ext}`) AND any old
 /// inline `athumbs.thumb_data` BLOBs into `thumbnails.db`.
-pub(crate) fn migrate_legacy_cache_for_library(
+fn migrate_legacy_cache_for_library_with_progress<F>(
     library_id: &str,
     store: &ThumbStore,
-) -> Result<LegacyMigrationStats, String> {
+    on_progress: F,
+) -> Result<LegacyMigrationStats, String>
+where
+    F: FnMut(u64, u64),
+{
     let _access = t_cache_storage::access()?;
     let cache_root = t_cache_storage::root()?;
     let library_cache_dir = cache_root.join(library_id);
@@ -1197,15 +1372,28 @@ pub(crate) fn migrate_legacy_cache_for_library(
     let lib_conn = Connection::open(&db_path)
         .map_err(|e| format!("Failed to open library DB for thumbnail migration: {e}"))?;
     let _ = lib_conn.busy_timeout(Duration::from_secs(5));
-    migrate_legacy_cache_with_conn(&library_cache_dir, &lib_conn, store)
+    migrate_legacy_cache_with_conn_progress(&library_cache_dir, &lib_conn, store, on_progress)
 }
 
 /// Core testable migration engine decoupled from global config/library paths.
+#[cfg(test)]
 pub(crate) fn migrate_legacy_cache_with_conn(
     library_cache_dir: &Path,
     lib_conn: &Connection,
     store: &ThumbStore,
 ) -> Result<LegacyMigrationStats, String> {
+    migrate_legacy_cache_with_conn_progress(library_cache_dir, lib_conn, store, |_, _| {})
+}
+
+pub(crate) fn migrate_legacy_cache_with_conn_progress<F>(
+    library_cache_dir: &Path,
+    lib_conn: &Connection,
+    store: &ThumbStore,
+    mut on_progress: F,
+) -> Result<LegacyMigrationStats, String>
+where
+    F: FnMut(u64, u64),
+{
     if store.is_legacy_migrated() {
         return Ok(LegacyMigrationStats::default());
     }
@@ -1213,8 +1401,8 @@ pub(crate) fn migrate_legacy_cache_with_conn(
     let mut stats = LegacyMigrationStats::default();
     let now_ts = chrono::Utc::now().timestamp();
 
-    // 1. Offload any very old inline `athumbs.thumb_data` BLOBs from `library.db`
-    // into `thumbnails.db` in 256-row batches, clearing inline BLOBs only after commit.
+    // 1. Inspect legacy catalog state and discover loose files up front so we
+    //    can report an accurate `(done, total)` progress indicator.
     let has_athumbs = lib_conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='athumbs')",
@@ -1223,67 +1411,21 @@ pub(crate) fn migrate_legacy_cache_with_conn(
         )
         .unwrap_or(false);
 
+    let inline_total: u64 = if has_athumbs {
+        lib_conn
+            .query_row(
+                "SELECT COUNT(*) FROM athumbs WHERE thumb_data IS NOT NULL AND length(thumb_data) > 0",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as u64
+    } else {
+        0
+    };
+
     let mut key_map: HashMap<String, (i64, Option<i64>, Option<i64>, Option<i64>)> = HashMap::new();
     if has_athumbs {
-        loop {
-            let batch_rows: Vec<(i64, Option<String>, Option<i64>, Option<i64>, Option<i64>, Vec<u8>)> = {
-                let mut stmt = lib_conn
-                    .prepare(
-                        "SELECT file_id, thumb_key, thumb_mtime, thumb_size, updated_at, thumb_data
-                         FROM athumbs
-                         WHERE thumb_data IS NOT NULL AND length(thumb_data) > 0
-                         LIMIT ?1",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![LEGACY_MIGRATION_BATCH_SIZE as i64], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    })
-                    .map_err(|e| e.to_string())?;
-                rows.collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?
-            };
-            if batch_rows.is_empty() {
-                break;
-            }
-            let mut to_store = Vec::with_capacity(batch_rows.len());
-            let mut clear_ids = Vec::with_capacity(batch_rows.len());
-            for (file_id, thumb_key, thumb_mtime, thumb_size, updated_at, data) in batch_rows {
-                clear_ids.push(file_id);
-                let mime = t_protocol::detect_image_mime(&data).to_string();
-                let key = thumb_key.unwrap_or_else(|| format!("inline-{file_id}"));
-                stats.migrated_bytes = stats.migrated_bytes.saturating_add(data.len() as u64);
-                to_store.push(StoredThumb {
-                    file_id,
-                    thumb_key: key,
-                    mime_type: mime,
-                    thumb_size: thumb_size.unwrap_or(512),
-                    thumb_mtime,
-                    updated_at: updated_at.unwrap_or(now_ts),
-                    data: Arc::new(data),
-                });
-            }
-            store.put_batch_sync(to_store, true)?;
-            stats.inline_migrated += clear_ids.len() as u64;
-            let tx = lib_conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            {
-                let mut stmt = tx
-                    .prepare_cached("UPDATE athumbs SET thumb_data = NULL WHERE file_id = ?1")
-                    .map_err(|e| e.to_string())?;
-                for fid in &clear_ids {
-                    stmt.execute(params![fid]).map_err(|e| e.to_string())?;
-                }
-            }
-            tx.commit().map_err(|e| e.to_string())?;
-        }
-
         // Load referenced thumb_key -> (file_id, thumb_mtime, thumb_size, updated_at) map.
         let mut stmt = lib_conn
             .prepare(
@@ -1399,7 +1541,78 @@ pub(crate) fn migrate_legacy_cache_with_conn(
         }
     }
 
-    // 4. Parallel read + single-tx batched SQLite commit + commit-then-unlink.
+    let total_work = inline_total + referenced_files.len() as u64 + orphan_files.len() as u64;
+    let mut progress_done = 0u64;
+    if total_work > 0 {
+        on_progress(0, total_work);
+    }
+
+    // 4. Offload any very old inline `athumbs.thumb_data` BLOBs from `library.db`
+    //    into `thumbnails.db` in 256-row batches, clearing inline BLOBs only after commit.
+    if inline_total > 0 {
+        loop {
+            let batch_rows: Vec<(i64, Option<String>, Option<i64>, Option<i64>, Option<i64>, Vec<u8>)> = {
+                let mut stmt = lib_conn
+                    .prepare(
+                        "SELECT file_id, thumb_key, thumb_mtime, thumb_size, updated_at, thumb_data
+                         FROM athumbs
+                         WHERE thumb_data IS NOT NULL AND length(thumb_data) > 0
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![LEGACY_MIGRATION_BATCH_SIZE as i64], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if batch_rows.is_empty() {
+                break;
+            }
+            let mut to_store = Vec::with_capacity(batch_rows.len());
+            let mut clear_ids = Vec::with_capacity(batch_rows.len());
+            for (file_id, thumb_key, thumb_mtime, thumb_size, updated_at, data) in batch_rows {
+                clear_ids.push(file_id);
+                let mime = t_protocol::detect_image_mime(&data).to_string();
+                let key = thumb_key.unwrap_or_else(|| format!("inline-{file_id}"));
+                stats.migrated_bytes = stats.migrated_bytes.saturating_add(data.len() as u64);
+                to_store.push(StoredThumb {
+                    file_id,
+                    thumb_key: key,
+                    mime_type: mime,
+                    thumb_size: thumb_size.unwrap_or(512),
+                    thumb_mtime,
+                    updated_at: updated_at.unwrap_or(now_ts),
+                    data: Arc::new(data),
+                });
+            }
+            store.put_batch_sync(to_store, true)?;
+            stats.inline_migrated += clear_ids.len() as u64;
+            let tx = lib_conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare_cached("UPDATE athumbs SET thumb_data = NULL WHERE file_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                for fid in &clear_ids {
+                    stmt.execute(params![fid]).map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            progress_done += clear_ids.len() as u64;
+            on_progress(progress_done, total_work);
+        }
+    }
+
+    // 5. Parallel read + single-tx batched SQLite commit + lock-tolerant commit-then-unlink.
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(2);
@@ -1461,29 +1674,46 @@ pub(crate) fn migrate_legacy_cache_with_conn(
             store.put_batch_sync(thumbs, true)?;
             stats.migrated_files += paths_to_unlink.len() as u64;
             stats.migrated_bytes = stats.migrated_bytes.saturating_add(batch_bytes);
-            // Commit succeeded: now safe to remove the migrated legacy files.
+            // Commit succeeded: remove the migrated legacy files with lock retry.
+            // If an external process (e.g. AV scanner on Windows) holds a persistent
+            // lock, defer marking `legacy_migrated` so the next launch finishes cleanup
+            // with `INSERT OR IGNORE` and zero duplicate data loss.
             for path in paths_to_unlink {
-                let _ = fs::remove_file(path);
+                match remove_file_with_lock_retry(&path) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        stats.deferred_unlinks += 1;
+                    }
+                }
             }
         }
+        progress_done += chunk.len() as u64;
+        on_progress(progress_done, total_work);
     }
 
-    // 5. Remove unreferenced legacy orphan files and prune empty hex/album dirs.
+    // 6. Remove unreferenced legacy orphan files and prune empty hex/album dirs.
     for orphan in orphan_files {
-        if fs::remove_file(orphan).is_ok() {
-            stats.orphans_removed += 1;
+        match remove_file_with_lock_retry(&orphan) {
+            Ok(true) => stats.orphans_removed += 1,
+            Ok(false) | Err(_) => stats.deferred_unlinks += 1,
+        }
+        progress_done += 1;
+        if progress_done % 256 == 0 || progress_done >= total_work {
+            on_progress(progress_done, total_work);
         }
     }
     for hex_dir in hex_dirs {
-        let _ = fs::remove_dir(hex_dir);
+        remove_dir_with_lock_retry(&hex_dir);
     }
     for album_dir in legacy_album_dirs {
         // Non-recursive remove_dir preserves `{album_id}/edit-thumbnails/` if present.
-        let _ = fs::remove_dir(album_dir);
+        remove_dir_with_lock_retry(&album_dir);
     }
 
-    // 6. Mark one-shot migration complete and checkpoint WAL.
-    store.mark_legacy_migrated()?;
+    // 7. Mark one-shot migration complete when all unlinks succeeded, and checkpoint WAL.
+    if stats.deferred_unlinks == 0 {
+        store.mark_legacy_migrated()?;
+    }
     let _ = store.checkpoint();
     Ok(stats)
 }
@@ -1685,5 +1915,276 @@ mod tests {
         store2.shutdown();
         drop(store2);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleted_thumbnails_reclaim_disk_space_via_incremental_vacuum() {
+        let dir = std::env::temp_dir().join(format!("lap-thumbdb-reclaim-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("thumbnails.db");
+        let store = ThumbStore::open_at_path(db_path.clone()).unwrap();
+
+        // Populate 400 x 35 KB thumbnails (~14 MB).
+        let thumbs: Vec<StoredThumb> = (1..=400i64)
+            .map(|i| make_thumb(i, &format!("k{i:04}"), (i % 251) as u8, 35 * 1024))
+            .collect();
+        store.put_batch_sync(thumbs, false).unwrap();
+        store.checkpoint().unwrap();
+        let size_full = db_files_disk_size(&db_path);
+        assert!(size_full >= 13 * 1024 * 1024, "expected >= 13 MiB, got {size_full}");
+
+        // Delete 360 thumbnails (90%) via normal async delete path -> auto incremental vacuum.
+        let to_delete: Vec<i64> = (41..=400).collect();
+        store.delete_many_async(to_delete).unwrap();
+        store.flush().unwrap();
+        store.checkpoint().unwrap();
+        let size_after_auto = db_files_disk_size(&db_path);
+        assert!(
+            size_after_auto < size_full / 2,
+            "auto incremental_vacuum should shrink DB substantially: before={size_full}, after={size_after_auto}"
+        );
+
+        // Clean orphans down to 10 remaining thumbnails -> full incremental vacuum + truncate.
+        let mut valid = HashMap::new();
+        for i in 1..=10i64 {
+            valid.insert(i, format!("k{i:04}"));
+        }
+        let (removed, _) = store.clean_orphans(valid).unwrap();
+        assert_eq!(removed, 30);
+        let size_after_clean = db_files_disk_size(&db_path);
+        assert!(
+            size_after_clean < size_full / 4,
+            "clean_orphans should reclaim >75% of disk space: full={size_full}, final={size_after_clean}"
+        );
+
+        store.shutdown();
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_migration_retries_transient_locks_and_defers_persistent_locks() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lap-thumbdb-locks-{}", uuid::Uuid::new_v4()));
+        let lib_cache = dir.join("cache").join("default");
+        let hex_a = lib_cache.join("1").join("aa");
+        fs::create_dir_all(&hex_a).unwrap();
+
+        let locked_path = hex_a.join("aa0001.jpg");
+        let transient_path = hex_a.join("aa0002.jpg");
+        let bytes1 = sample_jpeg(1, 2048);
+        let bytes2 = sample_jpeg(2, 2048);
+        fs::write(&locked_path, &bytes1).unwrap();
+        fs::write(&transient_path, &bytes2).unwrap();
+
+        let lib_conn = Connection::open_in_memory().unwrap();
+        lib_conn
+            .execute_batch(
+                "CREATE TABLE athumbs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL UNIQUE,
+                    error_code INTEGER NOT NULL,
+                    thumb_data BLOB,
+                    thumb_key TEXT,
+                    thumb_mtime INTEGER,
+                    thumb_size INTEGER,
+                    updated_at INTEGER
+                );
+                INSERT INTO athumbs(file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at)
+                VALUES (1, 0, NULL, 'aa0001', 100, 512, 200),
+                       (2, 0, NULL, 'aa0002', 101, 512, 201);",
+            )
+            .unwrap();
+
+        // Hold a persistent read-shared lock (allows fs::read, blocks fs::remove_file on Windows)
+        // on file 1, and a brief 25ms lock on file 2.
+        let persistent_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only (no FILE_SHARE_DELETE)
+            .open(&locked_path)
+            .unwrap();
+        let transient_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&transient_path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(transient_handle);
+        });
+
+        let db_path = lib_cache.join(THUMB_DB_DIR_NAME).join(THUMB_DB_FILE_NAME);
+        let store = ThumbStore::open_at_path(db_path).unwrap();
+        let mut progress_events = Vec::new();
+        let stats = migrate_legacy_cache_with_conn_progress(
+            &lib_cache,
+            &lib_conn,
+            &store,
+            |done, total| progress_events.push((done, total)),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+
+        assert_eq!(stats.migrated_files, 2);
+        assert_eq!(stats.deferred_unlinks, 1, "only the persistently locked file should defer");
+        assert!(!transient_path.exists(), "transient lock should clear via retry");
+        assert!(locked_path.exists(), "persistently locked file still on disk until unlocked");
+        assert!(!store.is_legacy_migrated(), "should defer legacy_migrated flag until unlinks finish");
+        assert_eq!(store.get(1).unwrap().unwrap().data.as_slice(), bytes1.as_slice());
+        assert_eq!(store.get(2).unwrap().unwrap().data.as_slice(), bytes2.as_slice());
+        assert!(!progress_events.is_empty());
+        assert_eq!(progress_events.last().copied(), Some((2, 2)));
+
+        // Release lock and re-run: finishes cleanup cleanly and sets legacy_migrated = '1'.
+        drop(persistent_handle);
+        let stats2 = migrate_legacy_cache_with_conn(&lib_cache, &lib_conn, &store).unwrap();
+        assert_eq!(stats2.deferred_unlinks, 0);
+        assert!(!locked_path.exists());
+        assert!(store.is_legacy_migrated());
+
+        store.shutdown();
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn env_thumb_db_cross_platform_benchmark() {
+        if std::env::var("LAP_TEST_THUMB_DB_BENCH").ok().as_deref() != Some("1") {
+            return;
+        }
+        let count: usize = std::env::var("LAP_TEST_THUMB_DB_COUNT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2000);
+        let payload_len = 35 * 1024;
+        let dir = std::env::temp_dir().join(format!("lap-thumbdb-bench-{}", uuid::Uuid::new_v4()));
+        let loose_root = dir.join("loose").join("1");
+        let db_path = dir.join("db").join("thumbnails.db");
+        fs::create_dir_all(&loose_root).unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..count)
+            .map(|i| sample_jpeg((i % 251) as u8, payload_len))
+            .collect();
+        let keys: Vec<String> = (0..count)
+            .map(|i| format!("{:02x}{:010x}", i & 0xFF, i))
+            .collect();
+
+        // 1. Loose-file writes (temp + rename, matching legacy layout)
+        let t0 = Instant::now();
+        for i in 0..count {
+            let bucket = loose_root.join(&keys[i][..2]);
+            fs::create_dir_all(&bucket).unwrap();
+            let final_path = bucket.join(format!("{}.jpg", keys[i]));
+            let tmp_path = bucket.join(format!("{}.jpg.tmp", keys[i]));
+            fs::write(&tmp_path, &payloads[i]).unwrap();
+            fs::rename(&tmp_path, &final_path).unwrap();
+        }
+        let loose_write_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. ThumbStore writes (batched WAL + flush + checkpoint)
+        let store = ThumbStore::open_at_path(db_path.clone()).unwrap();
+        let t0 = Instant::now();
+        for i in 0..count {
+            store
+                .put_async(StoredThumb {
+                    file_id: (i + 1) as i64,
+                    thumb_key: keys[i].clone(),
+                    mime_type: "image/jpeg".to_string(),
+                    thumb_size: 512,
+                    thumb_mtime: Some(1_700_000_000),
+                    updated_at: 1_700_000_000,
+                    data: Arc::new(payloads[i].clone()),
+                })
+                .unwrap();
+        }
+        store.flush().unwrap();
+        let db_write_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        store.shutdown();
+        drop(store);
+
+        // Pseudo-random read order
+        let mut order: Vec<usize> = (0..count).collect();
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in (1..count).rev() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = (rng as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        // 3. Loose-file random reads
+        let t0 = Instant::now();
+        let mut loose_bytes = 0usize;
+        for &i in &order {
+            let p = loose_root.join(&keys[i][..2]).join(format!("{}.jpg", keys[i]));
+            loose_bytes += fs::read(&p).unwrap().len();
+        }
+        let loose_read_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. ThumbStore fresh-reopen random single reads
+        let store_single = ThumbStore::open_at_path(db_path.clone()).unwrap();
+        let t0 = Instant::now();
+        let mut db_bytes = 0usize;
+        for &i in &order {
+            db_bytes += store_single.get((i + 1) as i64).unwrap().unwrap().data.len();
+        }
+        let db_single_read_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        store_single.shutdown();
+        drop(store_single);
+
+        // 5. ThumbStore fresh-reopen batch-100 viewport reads
+        let store_batch = ThumbStore::open_at_path(db_path.clone()).unwrap();
+        let t0 = Instant::now();
+        let mut batch_bytes = 0usize;
+        for chunk in order.chunks(100) {
+            let ids: Vec<i64> = chunk.iter().map(|&i| (i + 1) as i64).collect();
+            let map = store_batch.get_many(&ids).unwrap();
+            for t in map.values() {
+                batch_bytes += t.data.len();
+            }
+        }
+        let db_batch_read_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        store_batch.shutdown();
+        drop(store_batch);
+
+        // 6. Cache size check: WalkDir vs stat(thumbnails.db)
+        let t0 = Instant::now();
+        let walk_bytes: u64 = walkdir::WalkDir::new(&loose_root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        let loose_size_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let db_size_bytes = db_files_disk_size(&db_path);
+        let db_size_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(loose_bytes, db_bytes);
+        assert_eq!(loose_bytes, batch_bytes);
+        println!(
+            "[THUMB_DB_BENCH os={} count={} payload={}B]\n  write:  loose={:.1}ms vs db={:.1}ms ({:.2}x)\n  read1:  loose={:.1}ms vs db={:.1}ms ({:.2}x)\n  read100:loose={:.1}ms vs db={:.1}ms ({:.2}x)\n  size:   loose={:.2}ms ({:.1}MB) vs db={:.3}ms ({:.1}MB, {:.0}x)",
+            std::env::consts::OS,
+            count,
+            payload_len,
+            loose_write_ms,
+            db_write_ms,
+            loose_write_ms / db_write_ms,
+            loose_read_ms,
+            db_single_read_ms,
+            loose_read_ms / db_single_read_ms,
+            loose_read_ms,
+            db_batch_read_ms,
+            loose_read_ms / db_batch_read_ms,
+            loose_size_ms,
+            walk_bytes as f64 / (1024.0 * 1024.0),
+            db_size_ms,
+            db_size_bytes as f64 / (1024.0 * 1024.0),
+            loose_size_ms / db_size_ms.max(0.001)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

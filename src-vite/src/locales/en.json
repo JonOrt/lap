@@ -340,6 +340,7 @@
       "discovering": "Scanning album... {count}/{total}",
       "preparing_previews": "Generating previews... {count}/{total}",
       "preparing_search": "Preparing search... {count}/{total}",
+      "migrating_thumb_cache": "Optimizing thumbnail cache... {count}/{total}",
       "complete": "Scan complete",
       "complete_with_issues": "Scan complete with {count} issues",
       "paused": "Scanning paused",

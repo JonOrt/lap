@@ -2321,6 +2321,18 @@ export async function listenEmbeddingProgress(callback) {
   return await listen('embedding_progress', callback);
 }
 
+export async function listenThumbCacheMigrationProgress(callback) {
+  return await listen('thumbnail_cache_migration_progress', callback);
+}
+
+export async function getThumbCacheMigrationStatus(libraryId = null) {
+  try {
+    return await invoke('get_thumb_cache_migration_status', { libraryId });
+  } catch (error) {
+    return null;
+  }
+}
+
 // listen face index finished
 export async function listenFaceIndexFinished(callback) {
   return await listen('face_index_finished', callback);
